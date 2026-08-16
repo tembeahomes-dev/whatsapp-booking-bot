@@ -9,14 +9,54 @@ import {
   listUpcomingBookings,
   UNIT_TYPES,
 } from "./booking.js";
+import { sendWhatsAppMessage, extractIncomingMessage } from "./whatsapp.js";
+import { handleIncomingMessage } from "./conversation.js";
 
 const app = express();
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
+const WEBHOOK_VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN;
 
 // --- Health check ---
 app.get("/health", (req, res) => res.json({ ok: true }));
+
+// --- WhatsApp webhook verification (Meta calls this once, on setup) ---
+app.get("/webhook", (req, res) => {
+  const mode = req.query["hub.mode"];
+  const token = req.query["hub.verify_token"];
+  const challenge = req.query["hub.challenge"];
+
+  if (mode === "subscribe" && token === WEBHOOK_VERIFY_TOKEN) {
+    console.log("Webhook verified successfully.");
+    return res.status(200).send(challenge);
+  }
+  return res.sendStatus(403);
+});
+
+// --- WhatsApp webhook: incoming guest messages arrive here ---
+app.post("/webhook", async (req, res) => {
+  // Respond immediately — WhatsApp expects a fast 200, retries otherwise.
+  res.sendStatus(200);
+
+  const incoming = extractIncomingMessage(req.body);
+  if (!incoming || incoming.type !== "text") return;
+
+  try {
+    const reply = await handleIncomingMessage(incoming.from, incoming.text);
+    await sendWhatsAppMessage(incoming.from, reply);
+  } catch (err) {
+    console.error("Error handling incoming message:", err);
+    try {
+      await sendWhatsAppMessage(
+        incoming.from,
+        "Sorry, something went wrong on our end. Please try again in a moment."
+      );
+    } catch (sendErr) {
+      console.error("Also failed to send error message:", sendErr);
+    }
+  }
+});
 
 // --- List unit types and their rates ---
 app.get("/unit-types", (req, res) => res.json(UNIT_TYPES));
