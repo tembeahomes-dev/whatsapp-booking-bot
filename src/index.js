@@ -7,6 +7,7 @@ import {
   confirmBooking,
   cancelBooking,
   listUpcomingBookings,
+  UNIT_TYPES,
 } from "./booking.js";
 
 const app = express();
@@ -17,15 +18,18 @@ const PORT = process.env.PORT || 3000;
 // --- Health check ---
 app.get("/health", (req, res) => res.json({ ok: true }));
 
+// --- List unit types and their rates ---
+app.get("/unit-types", (req, res) => res.json(UNIT_TYPES));
+
 // --- Availability ---
-// GET /availability?checkIn=2026-09-01&checkOut=2026-09-04
+// GET /availability?unitType=2BR&checkIn=2026-09-01&checkOut=2026-09-04
 app.get("/availability", async (req, res) => {
   try {
-    const { checkIn, checkOut } = req.query;
-    if (!checkIn || !checkOut) {
-      return res.status(400).json({ error: "checkIn and checkOut are required (YYYY-MM-DD)" });
+    const { unitType, checkIn, checkOut } = req.query;
+    if (!unitType || !checkIn || !checkOut) {
+      return res.status(400).json({ error: "unitType, checkIn and checkOut are required" });
     }
-    const result = await checkAvailability(checkIn, checkOut);
+    const result = await checkAvailability(unitType, checkIn, checkOut);
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -35,11 +39,11 @@ app.get("/availability", async (req, res) => {
 // --- Quote ---
 app.get("/quote", (req, res) => {
   try {
-    const { checkIn, checkOut, guests } = req.query;
-    if (!checkIn || !checkOut) {
-      return res.status(400).json({ error: "checkIn and checkOut are required (YYYY-MM-DD)" });
+    const { unitType, checkIn, checkOut, guests } = req.query;
+    if (!unitType || !checkIn || !checkOut) {
+      return res.status(400).json({ error: "unitType, checkIn and checkOut are required" });
     }
-    const quote = getQuote(checkIn, checkOut, guests ? Number(guests) : 1);
+    const quote = getQuote(unitType, checkIn, checkOut, guests ? Number(guests) : 1);
     res.json(quote);
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -49,16 +53,16 @@ app.get("/quote", (req, res) => {
 // --- Create a tentative hold (before payment) ---
 app.post("/holds", async (req, res) => {
   try {
-    const { checkIn, checkOut, guestName, guestPhone, guests } = req.body;
-    if (!checkIn || !checkOut) {
-      return res.status(400).json({ error: "checkIn and checkOut are required" });
+    const { unitType, checkIn, checkOut, guestName, guestPhone, guests } = req.body;
+    if (!unitType || !checkIn || !checkOut) {
+      return res.status(400).json({ error: "unitType, checkIn and checkOut are required" });
     }
-    const availability = await checkAvailability(checkIn, checkOut);
+    const availability = await checkAvailability(unitType, checkIn, checkOut);
     if (!availability.available) {
       return res.status(409).json({ error: "Not available", availability });
     }
-    const quote = getQuote(checkIn, checkOut, guests || 1);
-    const hold = await createHold({ checkIn, checkOut, guestName, guestPhone, guests, quote });
+    const quote = getQuote(unitType, checkIn, checkOut, guests || 1);
+    const hold = await createHold({ unitType, checkIn, checkOut, guestName, guestPhone, guests, quote });
     res.json({ ...hold, quote });
   } catch (err) {
     res.status(500).json({ error: err.message });

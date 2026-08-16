@@ -2,11 +2,29 @@ import "dotenv/config";
 import { getCalendarClient } from "./googleAuth.js";
 
 const CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID;
-const NIGHTLY_RATE = Number(process.env.NIGHTLY_RATE_KES || 0);
 const CLEANING_FEE = Number(process.env.CLEANING_FEE_KES || 0);
 const MIN_NIGHTS = Number(process.env.MIN_NIGHTS || 1);
 const CHECK_IN_HOUR = Number(process.env.CHECK_IN_HOUR || 14);
 const CHECK_OUT_HOUR = Number(process.env.CHECK_OUT_HOUR || 11);
+
+/**
+ * Per-unit-type nightly rates. Each unit type is tracked independently on
+ * the calendar (a 1BR booking does not block the 2BR or 3BR), using an
+ * extendedProperty tag on each event.
+ */
+export const UNIT_TYPES = {
+  "1BR": { label: "1 Bedroom", nightlyRate: Number(process.env.RATE_1BR_KES || 4000) },
+  "2BR": { label: "2 Bedroom", nightlyRate: Number(process.env.RATE_2BR_KES || 6000) },
+  "3BR": { label: "3 Bedroom", nightlyRate: Number(process.env.RATE_3BR_KES || 9000) },
+};
+
+function assertValidUnitType(unitType) {
+  if (!UNIT_TYPES[unitType]) {
+    throw new Error(
+      `Unknown unitType "${unitType}". Must be one of: ${Object.keys(UNIT_TYPES).join(", ")}`
+    );
+  }
+}
 
 /** Parses "YYYY-MM-DD" into a Date at local midnight. */
 function parseDate(dateStr) {
@@ -21,11 +39,13 @@ function nightsBetween(checkIn, checkOut) {
 }
 
 /**
- * Checks whether the property is free for the given date range.
+ * Checks whether a specific unit type is free for the given date range.
  * checkIn/checkOut are "YYYY-MM-DD" strings. checkOut is exclusive
  * (the night of checkOut is NOT booked — standard hotel-style range).
  */
-export async function checkAvailability(checkIn, checkOut) {
+export async function checkAvailability(unitType, checkIn, checkOut) {
+  assertValidUnitType(unitType);
+
   const nights = nightsBetween(checkIn, checkOut);
   if (nights < 1) {
     return { available: false, reason: "Check-out must be after check-in." };
@@ -39,12 +59,8 @@ export async function checkAvailability(checkIn, checkOut) {
 
   const calendar = getCalendarClient();
 
-  const timeMin = new Date(
-    `${checkIn}T00:00:00`
-  ).toISOString();
-  const timeMax = new Date(
-    `${checkOut}T00:00:00`
-  ).toISOString();
+  const timeMin = new Date(`${checkIn}T00:00:00`).toISOString();
+  const timeMax = new Date(`${checkOut}T00:00:00`).toISOString();
 
   const res = await calendar.events.list({
     calendarId: CALENDAR_ID,
@@ -55,11 +71,14 @@ export async function checkAvailability(checkIn, checkOut) {
   });
 
   const conflicts = (res.data.items || []).filter(
-    (ev) => ev.extendedProperties?.private?.bookingType === "reservation"
+    (ev) =>
+      ev.extendedProperties?.private?.bookingType === "reservation" &&
+      ev.extendedProperties?.private?.unitType === unitType
   );
 
   return {
     available: conflicts.length === 0,
+    unitType,
     nights,
     conflicts: conflicts.map((ev) => ({
       summary: ev.summary,
@@ -69,22 +88,28 @@ export async function checkAvailability(checkIn, checkOut) {
   };
 }
 
-/** Computes a price quote for a stay. Does not touch the calendar. */
-export function getQuote(checkIn, checkOut, guests = 1) {
+/** Computes a price quote for a stay in a given unit type. Does not touch the calendar. */
+export function getQuote(unitType, checkIn, checkOut, guests = 1) {
+  assertValidUnitType(unitType);
+
   const nights = nightsBetween(checkIn, checkOut);
   if (nights < 1) throw new Error("Check-out must be after check-in.");
 
-  const subtotal = nights * NIGHTLY_RATE;
+  const nightlyRate = UNIT_TYPES[unitType].nightlyRate;
+  const subtotal = nights * nightlyRate;
   const total = subtotal + CLEANING_FEE;
 
   return {
+    unitType,
+    unitLabel: UNIT_TYPES[unitType].label,
     nights,
-    nightlyRate: NIGHTLY_RATE,
+    nightlyRate,
     subtotal,
     cleaningFee: CLEANING_FEE,
     total,
     currency: "KES",
     guests,
+    note: "Rate is all-inclusive except electricity, billed separately.",
   };
 }
 
@@ -95,15 +120,17 @@ export function getQuote(checkIn, checkOut, guests = 1) {
  * cancelBooking() if it expires/fails.
  */
 export async function createHold(
-  { checkIn, checkOut, guestName, guestPhone, guests, quote },
+  { unitType, checkIn, checkOut, guestName, guestPhone, guests, quote },
   holdMinutes = 30
 ) {
+  assertValidUnitType(unitType);
   const calendar = getCalendarClient();
 
   const event = {
-    summary: `HOLD - ${guestName || "Unnamed guest"}`,
+    summary: `HOLD - ${UNIT_TYPES[unitType].label} - ${guestName || "Unnamed guest"}`,
     description:
       `Tentative booking pending payment.\n` +
+      `Unit: ${UNIT_TYPES[unitType].label}\n` +
       `Guest: ${guestName || "?"}\n` +
       `Phone: ${guestPhone || "?"}\n` +
       `Guests: ${guests ?? "?"}\n` +
@@ -114,6 +141,7 @@ export async function createHold(
     extendedProperties: {
       private: {
         bookingType: "hold",
+        unitType,
         guestPhone: guestPhone || "",
         expiresAt: new Date(Date.now() + holdMinutes * 60 * 1000).toISOString(),
       },
@@ -185,6 +213,7 @@ export async function listUpcomingBookings(daysAhead = 90) {
     summary: ev.summary,
     start: ev.start?.date || ev.start?.dateTime,
     end: ev.end?.date || ev.end?.dateTime,
+    unitType: ev.extendedProperties?.private?.unitType || "unknown",
     type: ev.extendedProperties?.private?.bookingType || "unknown",
   }));
 }
@@ -193,6 +222,6 @@ export const config = {
   CHECK_IN_HOUR,
   CHECK_OUT_HOUR,
   MIN_NIGHTS,
-  NIGHTLY_RATE,
   CLEANING_FEE,
+  UNIT_TYPES,
 };
