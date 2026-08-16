@@ -36,10 +36,13 @@ app.get("/webhook", (req, res) => {
 
 // --- WhatsApp webhook: incoming guest messages arrive here ---
 app.post("/webhook", async (req, res) => {
+  console.log("Webhook POST received:", JSON.stringify(req.body));
+
   // Respond immediately — WhatsApp expects a fast 200, retries otherwise.
   res.sendStatus(200);
 
   const incoming = extractIncomingMessage(req.body);
+  console.log("Extracted incoming message:", JSON.stringify(incoming));
   if (!incoming || incoming.type !== "text") return;
 
   try {
