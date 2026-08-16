@@ -1,0 +1,198 @@
+import "dotenv/config";
+import { getCalendarClient } from "./googleAuth.js";
+
+const CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID;
+const NIGHTLY_RATE = Number(process.env.NIGHTLY_RATE_KES || 0);
+const CLEANING_FEE = Number(process.env.CLEANING_FEE_KES || 0);
+const MIN_NIGHTS = Number(process.env.MIN_NIGHTS || 1);
+const CHECK_IN_HOUR = Number(process.env.CHECK_IN_HOUR || 14);
+const CHECK_OUT_HOUR = Number(process.env.CHECK_OUT_HOUR || 11);
+
+/** Parses "YYYY-MM-DD" into a Date at local midnight. */
+function parseDate(dateStr) {
+  const d = new Date(`${dateStr}T00:00:00`);
+  if (isNaN(d.getTime())) throw new Error(`Invalid date: "${dateStr}"`);
+  return d;
+}
+
+function nightsBetween(checkIn, checkOut) {
+  const ms = parseDate(checkOut).getTime() - parseDate(checkIn).getTime();
+  return Math.round(ms / (1000 * 60 * 60 * 24));
+}
+
+/**
+ * Checks whether the property is free for the given date range.
+ * checkIn/checkOut are "YYYY-MM-DD" strings. checkOut is exclusive
+ * (the night of checkOut is NOT booked — standard hotel-style range).
+ */
+export async function checkAvailability(checkIn, checkOut) {
+  const nights = nightsBetween(checkIn, checkOut);
+  if (nights < 1) {
+    return { available: false, reason: "Check-out must be after check-in." };
+  }
+  if (nights < MIN_NIGHTS) {
+    return {
+      available: false,
+      reason: `Minimum stay is ${MIN_NIGHTS} nights.`,
+    };
+  }
+
+  const calendar = getCalendarClient();
+
+  const timeMin = new Date(
+    `${checkIn}T00:00:00`
+  ).toISOString();
+  const timeMax = new Date(
+    `${checkOut}T00:00:00`
+  ).toISOString();
+
+  const res = await calendar.events.list({
+    calendarId: CALENDAR_ID,
+    timeMin,
+    timeMax,
+    singleEvents: true,
+    orderBy: "startTime",
+  });
+
+  const conflicts = (res.data.items || []).filter(
+    (ev) => ev.extendedProperties?.private?.bookingType === "reservation"
+  );
+
+  return {
+    available: conflicts.length === 0,
+    nights,
+    conflicts: conflicts.map((ev) => ({
+      summary: ev.summary,
+      start: ev.start?.date || ev.start?.dateTime,
+      end: ev.end?.date || ev.end?.dateTime,
+    })),
+  };
+}
+
+/** Computes a price quote for a stay. Does not touch the calendar. */
+export function getQuote(checkIn, checkOut, guests = 1) {
+  const nights = nightsBetween(checkIn, checkOut);
+  if (nights < 1) throw new Error("Check-out must be after check-in.");
+
+  const subtotal = nights * NIGHTLY_RATE;
+  const total = subtotal + CLEANING_FEE;
+
+  return {
+    nights,
+    nightlyRate: NIGHTLY_RATE,
+    subtotal,
+    cleaningFee: CLEANING_FEE,
+    total,
+    currency: "KES",
+    guests,
+  };
+}
+
+/**
+ * Creates a tentative (unpaid) hold on the calendar. Use this as soon as a
+ * guest commits to dates, BEFORE payment, so two guests can't double-book
+ * while one is paying. Call confirmBooking() once payment clears, or
+ * cancelBooking() if it expires/fails.
+ */
+export async function createHold(
+  { checkIn, checkOut, guestName, guestPhone, guests, quote },
+  holdMinutes = 30
+) {
+  const calendar = getCalendarClient();
+
+  const event = {
+    summary: `HOLD - ${guestName || "Unnamed guest"}`,
+    description:
+      `Tentative booking pending payment.\n` +
+      `Guest: ${guestName || "?"}\n` +
+      `Phone: ${guestPhone || "?"}\n` +
+      `Guests: ${guests ?? "?"}\n` +
+      `Quote: ${quote?.total ?? "?"} ${quote?.currency ?? ""}`,
+    start: { date: checkIn },
+    end: { date: checkOut },
+    colorId: "5", // yellow = tentative
+    extendedProperties: {
+      private: {
+        bookingType: "hold",
+        guestPhone: guestPhone || "",
+        expiresAt: new Date(Date.now() + holdMinutes * 60 * 1000).toISOString(),
+      },
+    },
+  };
+
+  const res = await calendar.events.insert({
+    calendarId: CALENDAR_ID,
+    requestBody: event,
+  });
+
+  return { eventId: res.data.id, expiresInMinutes: holdMinutes };
+}
+
+/** Upgrades a hold to a confirmed, paid reservation after payment succeeds. */
+export async function confirmBooking(eventId, paymentRef) {
+  const calendar = getCalendarClient();
+
+  const existing = await calendar.events.get({
+    calendarId: CALENDAR_ID,
+    eventId,
+  });
+
+  const res = await calendar.events.patch({
+    calendarId: CALENDAR_ID,
+    eventId,
+    requestBody: {
+      summary: existing.data.summary.replace("HOLD - ", "BOOKED - "),
+      colorId: "10", // green = confirmed
+      extendedProperties: {
+        private: {
+          ...existing.data.extendedProperties?.private,
+          bookingType: "reservation",
+          paymentRef: paymentRef || "",
+          confirmedAt: new Date().toISOString(),
+        },
+      },
+    },
+  });
+
+  return { eventId: res.data.id, status: "confirmed" };
+}
+
+/** Cancels a hold or a confirmed booking (e.g. payment expired or failed). */
+export async function cancelBooking(eventId) {
+  const calendar = getCalendarClient();
+  await calendar.events.delete({ calendarId: CALENDAR_ID, eventId });
+  return { eventId, status: "cancelled" };
+}
+
+/** Lists upcoming confirmed + held bookings, useful for a host dashboard later. */
+export async function listUpcomingBookings(daysAhead = 90) {
+  const calendar = getCalendarClient();
+  const timeMin = new Date().toISOString();
+  const timeMax = new Date(
+    Date.now() + daysAhead * 24 * 60 * 60 * 1000
+  ).toISOString();
+
+  const res = await calendar.events.list({
+    calendarId: CALENDAR_ID,
+    timeMin,
+    timeMax,
+    singleEvents: true,
+    orderBy: "startTime",
+  });
+
+  return (res.data.items || []).map((ev) => ({
+    id: ev.id,
+    summary: ev.summary,
+    start: ev.start?.date || ev.start?.dateTime,
+    end: ev.end?.date || ev.end?.dateTime,
+    type: ev.extendedProperties?.private?.bookingType || "unknown",
+  }));
+}
+
+export const config = {
+  CHECK_IN_HOUR,
+  CHECK_OUT_HOUR,
+  MIN_NIGHTS,
+  NIGHTLY_RATE,
+  CLEANING_FEE,
+};
